@@ -138,6 +138,8 @@ static int tracker_exchange(const char *msg, char *reply, int cap) {
     return n;
 }
 
+static void remember_refresh(const char *filename, int start, int end);
+
 static void do_list(void) {
     char reply[REPLY_CAP];
     tracker_exchange("<$REQ LIST>\n", reply, (int)sizeof reply);
@@ -151,6 +153,41 @@ static void createtracker(char *filename, int filesize, char *description, char 
              "<$createtracker %s %d %s %s 127.0.0.1 %d>\n",
              filename, filesize, description, md5, my_port);
     tracker_exchange(msg, reply, (int)sizeof reply);
+    if (strstr(reply, "success") != NULL) {
+        remember_refresh(filename, 0, filesize);
+    }
+}
+
+#define MAX_REFRESH 64
+
+typedef struct {
+    char filename[256];
+    int start;
+    int end;
+} refresh_entry;
+
+static refresh_entry refreshes[MAX_REFRESH];
+static int nrefresh = 0;
+static mutex_t refresh_lock;
+
+static void remember_refresh(const char *filename, int start, int end) {
+    int i;
+    mutex_lock(&refresh_lock);
+    for (i = 0; i < nrefresh; i++) {
+        if (strcmp(refreshes[i].filename, filename) == 0) {
+            refreshes[i].start = start;
+            refreshes[i].end = end;
+            mutex_unlock(&refresh_lock);
+            return;
+        }
+    }
+    if (nrefresh < MAX_REFRESH) {
+        snprintf(refreshes[nrefresh].filename, sizeof refreshes[nrefresh].filename, "%s", filename);
+        refreshes[nrefresh].start = start;
+        refreshes[nrefresh].end = end;
+        nrefresh++;
+    }
+    mutex_unlock(&refresh_lock);
 }
 
 static void updatetracker(char *filename, int start, int end) {
@@ -161,6 +198,32 @@ static void updatetracker(char *filename, int start, int end) {
              "<$updatetracker %s %d %d 127.0.0.1 %d>\n",
              filename, start, end, my_port);
     tracker_exchange(msg, reply, (int)sizeof reply);
+    if (strstr(reply, "success") != NULL) {
+        remember_refresh(filename, start, end);
+    }
+}
+
+/* Re-send the last successful range for each file every update_interval seconds. */
+THREAD_FN(refresh_thread, arg) {
+    (void)arg;
+    logmsg("updatetracker refresh every %d seconds\n", update_interval);
+    for (;;) {
+        refresh_entry copy[MAX_REFRESH];
+        int n;
+        int i;
+        sleep_ms(update_interval * 1000);
+        mutex_lock(&refresh_lock);
+        n = nrefresh;
+        if (n > 0) {
+            memcpy(copy, refreshes, (size_t)n * sizeof copy[0]);
+        }
+        mutex_unlock(&refresh_lock);
+        for (i = 0; i < n; i++) {
+            logmsg("Periodic updatetracker %s %d-%d\n", copy[i].filename, copy[i].start, copy[i].end);
+            updatetracker(copy[i].filename, copy[i].start, copy[i].end);
+        }
+    }
+    THREAD_RETURN;
 }
 
 static int safe_name(const char *name) {
@@ -305,6 +368,7 @@ static void do_download(const char *name, const char *ip, int port) {
 
     if (ok) {
         logmsg("File %s download complete (%ld bytes)\n", name, start);
+        updatetracker((char *)name, 0, (int)start);
     } else {
         remove(path);
         logmsg("Download of %s failed\n", name);
@@ -533,6 +597,7 @@ static void print_banner(void) {
     logmsg("  Tracker: %s:%d\n", tracker_ip, tracker_port);
     logmsg("  Listen port: %d\n", my_port);
     logmsg("  Shared folder: %s\n", shared_dir);
+    logmsg("  Update interval: %d seconds\n", update_interval);
     logmsg("Type help for commands.\n");
 }
 
@@ -543,6 +608,7 @@ int main(int argc, char **argv) {
     }
     ensure_dir(shared_dir);
     ensure_dir("cache");
+    mutex_init(&refresh_lock);
 
     if (argc > 1) {
         char line[1024] = "";
@@ -569,6 +635,11 @@ int main(int argc, char **argv) {
             thread_detach(t);
         } else {
             logmsg("Could not start the listen thread\n");
+        }
+        if (thread_start(&t, refresh_thread, NULL)) {
+            thread_detach(t);
+        } else {
+            logmsg("Could not start the updatetracker refresh\n");
         }
     }
     sleep_ms(100);
