@@ -2,6 +2,7 @@
  * Tracker server.
  *
  * Handles LIST, GET, createtracker, and updatetracker.
+ * Drops peers that have not updated within the sconfig timeout.
  */
 
 #include "netutil.h"
@@ -19,6 +20,8 @@ static int server_port = 3490;
 static int peer_timeout = 900;
 static char read_msg[MAXLINE];
 static mutex_t track_lock;
+
+static int drop_dead_peers(const char *path, time_t now);
 
 static void send_str(socket_t sock, const char *text) {
     send_all(sock, text, (int)strlen(text));
@@ -239,6 +242,7 @@ static void handle_get_req(socket_t sock, const char *name) {
     }
     track_path(path, sizeof path, name);
     mutex_lock(&track_lock);
+    drop_dead_peers(path, time(NULL));
     if (read_file_all(path, &data, &len) != 0) {
         mutex_unlock(&track_lock);
         logmsg("GET missing tracker file: %s\n", path);
@@ -325,6 +329,119 @@ static void handle_createtracker_req(socket_t sock, const char *request) {
 
     mutex_unlock(&track_lock);
     send_str(sock, "<$createtracker success>\n");
+}
+
+/* Remove peer lines whose timestamp is older than peer_timeout. Caller holds track_lock. */
+static int drop_dead_peers(const char *path, time_t now) {
+    FILE *f;
+    char headers[32][512];
+    int nheader = 0;
+    char peer_ip[128][64];
+    int peer_port[128];
+    int peer_start[128];
+    int peer_end[128];
+    long long peer_time[128];
+    int npeers = 0;
+    int removed = 0;
+    int i;
+    int failed;
+    char tmp_path[520];
+    char buf[512];
+
+    f = fopen(path, "rb");
+    if (!f) {
+        return 0;
+    }
+    while (npeers < 128 && fgets(buf, sizeof buf, f)) {
+        char line[512];
+        char parsed_ip[64];
+        int parsed_port, parsed_start, parsed_end;
+        long long parsed_time;
+
+        snprintf(line, sizeof line, "%s", buf);
+        trim_inplace(line);
+        if (line[0] == '\0' || line[0] == '#') {
+            continue;
+        }
+        if (sscanf(line, "%63[^:]:%d:%d:%d:%lld",
+                   parsed_ip, &parsed_port, &parsed_start, &parsed_end, &parsed_time) == 5) {
+            if (now > parsed_time && (now - (time_t)parsed_time) > peer_timeout) {
+                removed++;
+                continue;
+            }
+            snprintf(peer_ip[npeers], 64, "%s", parsed_ip);
+            peer_port[npeers] = parsed_port;
+            peer_start[npeers] = parsed_start;
+            peer_end[npeers] = parsed_end;
+            peer_time[npeers] = parsed_time;
+            npeers++;
+        } else if (nheader < 32) {
+            snprintf(headers[nheader], sizeof headers[nheader], "%s", line);
+            nheader++;
+        }
+    }
+    fclose(f);
+    if (removed == 0) {
+        return 0;
+    }
+
+    snprintf(tmp_path, sizeof tmp_path, "%s.tmp", path);
+    f = fopen(tmp_path, "w");
+    if (!f) {
+        return 0;
+    }
+    failed = 0;
+    for (i = 0; i < nheader; i++) {
+        if (fprintf(f, "%s\n", headers[i]) < 0) {
+            failed = 1;
+        }
+    }
+    for (i = 0; i < npeers; i++) {
+        if (fprintf(f, "%s:%d:%d:%d:%lld\n",
+                    peer_ip[i], peer_port[i], peer_start[i], peer_end[i], peer_time[i]) < 0) {
+            failed = 1;
+        }
+    }
+    if (fclose(f) != 0) {
+        failed = 1;
+    }
+    if (failed || remove(path) != 0 || rename(tmp_path, path) != 0) {
+        remove(tmp_path);
+        return 0;
+    }
+    return removed;
+}
+
+static void sweep_dead_peers(void) {
+    char names[MAX_TRACK_FILES][256];
+    int n;
+    int i;
+    time_t now = time(NULL);
+
+    mutex_lock(&track_lock);
+    n = collect_track_names(names, MAX_TRACK_FILES);
+    for (i = 0; i < n; i++) {
+        char path[512];
+        int dropped;
+        if (path_join(path, sizeof path, torrent_dir, names[i]) != 0) {
+            continue;
+        }
+        dropped = drop_dead_peers(path, now);
+        if (dropped > 0) {
+            logmsg("Dropped %d dead peer(s) from %s\n", dropped, names[i]);
+        }
+    }
+    mutex_unlock(&track_lock);
+}
+
+THREAD_FN(cleanup_thread, arg) {
+    (void)arg;
+    logmsg("Dead-peer timeout is %d seconds\n", peer_timeout);
+    for (;;) {
+        sleep_ms(1000);
+        sweep_dead_peers();
+    }
+    THREAD_RETURN;
 }
 
 static void handle_updatetracker_req(socket_t sock, const char *request) {
@@ -551,6 +668,14 @@ int main(int argc, char **argv) {
     logmsg("Tracker listening on port %d\n", server_port);
     logmsg("Torrent directory: %s\n", torrent_dir);
     logmsg("Commands: LIST, GET, createtracker, updatetracker\n");
+    {
+        thread_t t;
+        if (thread_start(&t, cleanup_thread, NULL)) {
+            thread_detach(t);
+        } else {
+            logmsg("Could not start dead-peer cleanup\n");
+        }
+    }
 
     for (;;) {
         struct sockaddr_in client;
