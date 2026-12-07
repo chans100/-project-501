@@ -15,6 +15,7 @@ static int tracker_port = 3490;
 static int update_interval = 900;
 static int my_port = 5001;
 static char shared_dir[256] = "shared";
+static int send_delay_ms = 0;   /* wait before sending each chunk, from serverThreadConfig.cfg */
 
 static int load_key_file(const char *path, char lines[][256], int max_lines) {
     FILE *f = fopen(path, "r");
@@ -60,14 +61,22 @@ static int load_config_from(const char *dir) {
     if (n < 2) {
         return -1;
     }
+    /* first line is the port, last line is the shared folder.
+       if there is a line in between, it is the send delay in ms */
     my_port = atoi(lines[0]);
-    snprintf(shared_dir, sizeof shared_dir, "%s", lines[1]);
+    snprintf(shared_dir, sizeof shared_dir, "%s", lines[n - 1]);
+    if (n >= 3) {
+        send_delay_ms = atoi(lines[1]);
+    }
     if (tracker_port < 1 || tracker_port > 65535 || my_port < 1 || my_port > 65535) {
         logmsg("A config file has an invalid port.\n");
         return -1;
     }
     if (update_interval < 1) {
         update_interval = 900;
+    }
+    if (send_delay_ms < 0) {
+        send_delay_ms = 0;
     }
     return 0;
 }
@@ -262,6 +271,12 @@ THREAD_FN(serve_peer, arg) {
         if (path_join(path, sizeof path, shared_dir, name) != 0 || !(f = fopen(path, "rb"))) {
             send_all(s, "<GET invalid>\n", 14);
             continue;
+        }
+
+        /* slow down uploads on purpose. on one machine a big file would
+           finish instantly, and the demo needs it to take over 1 min 20 secs */
+        if (send_delay_ms > 0) {
+            sleep_ms(send_delay_ms);
         }
 
         got = 0;
@@ -598,6 +613,7 @@ static void print_banner(void) {
     logmsg("  Listen port: %d\n", my_port);
     logmsg("  Shared folder: %s\n", shared_dir);
     logmsg("  Update interval: %d seconds\n", update_interval);
+    logmsg("  Send delay: %d ms per chunk\n", send_delay_ms);
     logmsg("Type help for commands.\n");
 }
 
