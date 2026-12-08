@@ -202,7 +202,7 @@ static void handle_list_req(socket_t sock) {
 
     mutex_lock(&track_lock);
     n = collect_track_names(names, MAX_TRACK_FILES);
-    snprintf(line, sizeof line, "<$REP LIST %d>\n", n);
+    snprintf(line, sizeof line, "<REP LIST %d>\n", n);
     send_str(sock, line);
     for (i = 0; i < n; i++) {
         track_info ti;
@@ -221,11 +221,11 @@ static void handle_list_req(socket_t sock) {
                 snprintf(display, sizeof display, "%s", ti.filename);
             }
         }
-        snprintf(line, sizeof line, "<$%d %s %lld %s>\n", i + 1, display, (long long)size, md5);
+        snprintf(line, sizeof line, "<%d %s %lld %s>\n", i + 1, display, (long long)size, md5);
         send_str(sock, line);
     }
     mutex_unlock(&track_lock);
-    send_str(sock, "<$REP LIST END>\n");
+    send_str(sock, "<REP LIST END>\n");
     logmsg("list request handled (%d files).\n", n);
 }
 
@@ -237,7 +237,7 @@ static void handle_get_req(socket_t sock, const char *name) {
     char endline[128];
 
     if (!name || !name[0]) {
-        send_str(sock, "<$REP GET ferr>\n");
+        send_str(sock, "<REP GET ferr>\n");
         return;
     }
     track_path(path, sizeof path, name);
@@ -246,7 +246,7 @@ static void handle_get_req(socket_t sock, const char *name) {
     if (read_file_all(path, &data, &len) != 0) {
         mutex_unlock(&track_lock);
         logmsg("GET missing tracker file: %s\n", path);
-        send_str(sock, "<$REP GET ferr>\n");
+        send_str(sock, "<REP GET ferr>\n");
         return;
     }
     mutex_unlock(&track_lock);
@@ -255,16 +255,16 @@ static void handle_get_req(socket_t sock, const char *name) {
         char *grown = (char *)realloc(data, len + 1);
         if (!grown) {
             free(data);
-            send_str(sock, "<$REP GET ferr>\n");
+            send_str(sock, "<REP GET ferr>\n");
             return;
         }
         data = grown;
         data[len++] = '\n';
     }
     md5_buffer(data, len, md5);
-    send_str(sock, "<$REP GET BEGIN>\n");
+    send_str(sock, "<REP GET BEGIN>\n");
     send_all(sock, data, (int)len);
-    snprintf(endline, sizeof endline, "<$REP GET END %s>\n", md5);
+    snprintf(endline, sizeof endline, "<REP GET END %s>\n", md5);
     send_str(sock, endline);
     free(data);
     logmsg("GET %s (%zu bytes)\n", name, len);
@@ -285,12 +285,12 @@ static void handle_createtracker_req(socket_t sock, const char *request) {
     fields = sscanf(request, "%31s %255s %d %511s %32s %63s %d",
                     command, filename, &filesize, description, md5, ip, &port);
     if (fields != 7) {
-        send_str(sock, "<$createtracker fail>\n");
+        send_str(sock, "<createtracker fail>\n");
         return;
     }
 
     if (path_join(path, sizeof path, torrent_dir, filename) != 0) {
-        send_str(sock, "<$createtracker fail>\n");
+        send_str(sock, "<createtracker fail>\n");
         return;
     }
     strcat(path, ".track");
@@ -301,20 +301,20 @@ static void handle_createtracker_req(socket_t sock, const char *request) {
     if (f) {
         fclose(f);
         mutex_unlock(&track_lock);
-        send_str(sock, "<$createtracker ferr>\n");
+        send_str(sock, "<createtracker ferr>\n");
         return;
     }
 
     f = fopen(path, "w");
     if (!f) {
         mutex_unlock(&track_lock);
-        send_str(sock, "<$createtracker fail>\n");
+        send_str(sock, "<createtracker fail>\n");
         return;
     }
     else
     {
         time_t timestamp = time(NULL);
-        int failed = fprintf(f, "Filename: %s\nFizesize: %d\nDescriptions: %s\nMD5: %s\n%s:%d:0:%d:%lld\n",
+        int failed = fprintf(f, "Filename: %s\nFilesize: %d\nDescription: %s\nMD5: %s\n%s:%d:0:%d:%lld\n",
                         filename, filesize, description, md5, ip, port, filesize, (long long)timestamp) < 0;
         if (fclose(f) != 0) {
             failed = 1;
@@ -322,13 +322,13 @@ static void handle_createtracker_req(socket_t sock, const char *request) {
         if (failed) {
             remove(path);
             mutex_unlock(&track_lock);
-            send_str(sock, "<$createtracker fail>\n");
+            send_str(sock, "<createtracker fail>\n");
             return;
         }
     }
 
     mutex_unlock(&track_lock);
-    send_str(sock, "<$createtracker success>\n");
+    send_str(sock, "<createtracker succ>\n");
 }
 
 /* Remove peer lines whose timestamp is older than peer_timeout. Caller holds track_lock. */
@@ -474,16 +474,16 @@ static void handle_updatetracker_req(socket_t sock, const char *request) {
                     command, filename, &start_byte, &end_byte, ip, &port);
     if (fields != 6 || end_byte < start_byte || port < 1 || port > 65535) {
         if (filename[0] != '\0') {
-            snprintf(reply, sizeof reply, "<$updatetracker %s fail>\n", filename);
+            snprintf(reply, sizeof reply, "<updatetracker %s fail>\n", filename);
         } else {
-            snprintf(reply, sizeof reply, "<$updatetracker fail>\n");
+            snprintf(reply, sizeof reply, "<updatetracker fail>\n");
         }
         send_str(sock, reply);
         return;
     }
 
     if (path_join(path, sizeof path, torrent_dir, filename) != 0) {
-        snprintf(reply, sizeof reply, "<$updatetracker %s fail>\n", filename);
+        snprintf(reply, sizeof reply, "<updatetracker %s fail>\n", filename);
         send_str(sock, reply);
         return;
     }
@@ -493,7 +493,7 @@ static void handle_updatetracker_req(socket_t sock, const char *request) {
     f = fopen(path, "rb");
     if (!f) {
         mutex_unlock(&track_lock);
-        snprintf(reply, sizeof reply, "<$updatetracker %s ferr>\n", filename);
+        snprintf(reply, sizeof reply, "<updatetracker %s ferr>\n", filename);
         send_str(sock, reply);
         return;
     }
@@ -549,7 +549,7 @@ static void handle_updatetracker_req(socket_t sock, const char *request) {
     if (!found) {
         if (npeers >= 128) {
             mutex_unlock(&track_lock);
-            snprintf(reply, sizeof reply, "<$updatetracker %s fail>\n", filename);
+            snprintf(reply, sizeof reply, "<updatetracker %s fail>\n", filename);
             send_str(sock, reply);
             return;
         }
@@ -565,7 +565,7 @@ static void handle_updatetracker_req(socket_t sock, const char *request) {
     f = fopen(tmp_path, "w");
     if (!f) {
         mutex_unlock(&track_lock);
-        snprintf(reply, sizeof reply, "<$updatetracker %s fail>\n", filename);
+        snprintf(reply, sizeof reply, "<updatetracker %s fail>\n", filename);
         send_str(sock, reply);
         return;
     }
@@ -587,13 +587,13 @@ static void handle_updatetracker_req(socket_t sock, const char *request) {
     if (failed || remove(path) != 0 || rename(tmp_path, path) != 0) {
         remove(tmp_path);
         mutex_unlock(&track_lock);
-        snprintf(reply, sizeof reply, "<$updatetracker %s fail>\n", filename);
+        snprintf(reply, sizeof reply, "<updatetracker %s fail>\n", filename);
         send_str(sock, reply);
         return;
     }
 
     mutex_unlock(&track_lock);
-    snprintf(reply, sizeof reply, "<$updatetracker %s success>\n", filename);
+    snprintf(reply, sizeof reply, "<updatetracker %s succ>\n", filename);
     send_str(sock, reply);
 }
 

@@ -14,6 +14,7 @@ static char tracker_ip[64] = "127.0.0.1";
 static int tracker_port = 3490;
 static int update_interval = 900;
 static int my_port = 5001;
+static char my_ip[64] = "127.0.0.1";
 static char shared_dir[256] = "shared";
 
 static int load_key_file(const char *path, char lines[][256], int max_lines) {
@@ -139,10 +140,11 @@ static int tracker_exchange(const char *msg, char *reply, int cap) {
 }
 
 static void remember_refresh(const char *filename, int start, int end);
+static void refresh_shared_files(void);
 
 static void do_list(void) {
     char reply[REPLY_CAP];
-    tracker_exchange("<$REQ LIST>\n", reply, (int)sizeof reply);
+    tracker_exchange("<REQ LIST>\n", reply, (int)sizeof reply);
 }
 
 static void createtracker(char *filename, int filesize, char *description, char *md5) {
@@ -150,10 +152,10 @@ static void createtracker(char *filename, int filesize, char *description, char 
     char reply[8192];
 
     snprintf(msg, sizeof msg,
-             "<$createtracker %s %d %s %s 127.0.0.1 %d>\n",
-             filename, filesize, description, md5, my_port);
+             "<createtracker %s %d %s %s %s %d>\n",
+             filename, filesize, description, md5, my_ip, my_port);
     tracker_exchange(msg, reply, (int)sizeof reply);
-    if (strstr(reply, "success") != NULL) {
+    if (strstr(reply, "succ") != NULL) {
         remember_refresh(filename, 0, filesize);
     }
 }
@@ -195,10 +197,10 @@ static void updatetracker(char *filename, int start, int end) {
     char reply[8192];
 
     snprintf(msg, sizeof msg,
-             "<$updatetracker %s %d %d 127.0.0.1 %d>\n",
-             filename, start, end, my_port);
+             "<updatetracker %s %d %d %s %d>\n",
+             filename, start, end, my_ip, my_port);
     tracker_exchange(msg, reply, (int)sizeof reply);
-    if (strstr(reply, "success") != NULL) {
+    if (strstr(reply, "succ") != NULL) {
         remember_refresh(filename, start, end);
     }
 }
@@ -218,6 +220,7 @@ THREAD_FN(refresh_thread, arg) {
             memcpy(copy, refreshes, (size_t)n * sizeof copy[0]);
         }
         mutex_unlock(&refresh_lock);
+        refresh_shared_files();
         for (i = 0; i < n; i++) {
             logmsg("Periodic updatetracker %s %d-%d\n", copy[i].filename, copy[i].start, copy[i].end);
             updatetracker(copy[i].filename, copy[i].start, copy[i].end);
@@ -231,6 +234,60 @@ static int safe_name(const char *name) {
         return 0;
     }
     return strchr(name, '/') == NULL && strchr(name, '\\') == NULL;
+}
+
+static void refresh_shared_files(void) {
+#ifdef _WIN32
+    char pattern[512];
+    WIN32_FIND_DATAA fd;
+    HANDLE h;
+    snprintf(pattern, sizeof pattern, "%s\\*", shared_dir);
+    h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    do {
+        char path[512];
+        long long sz;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            continue;
+        }
+        if (!safe_name(fd.cFileName)) {
+            continue;
+        }
+        if (path_join(path, sizeof path, shared_dir, fd.cFileName) != 0) {
+            continue;
+        }
+        sz = file_size_of(path);
+        if (sz <= 0) {
+            continue;
+        }
+        updatetracker((char *)fd.cFileName, 0, (int)sz);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    DIR *dir = opendir(shared_dir);
+    struct dirent *ent;
+    if (!dir) {
+        return;
+    }
+    while ((ent = readdir(dir)) != NULL) {
+        char path[512];
+        long long sz;
+        if (!safe_name(ent->d_name)) {
+            continue;
+        }
+        if (path_join(path, sizeof path, shared_dir, ent->d_name) != 0) {
+            continue;
+        }
+        sz = file_size_of(path);
+        if (sz <= 0) {
+            continue;
+        }
+        updatetracker(ent->d_name, 0, (int)sz);
+    }
+    closedir(dir);
+#endif
 }
 
 THREAD_FN(serve_peer, arg) {
@@ -431,6 +488,162 @@ static int extract_get_body(const char *text, char **out_body, size_t *out_len,
     return 0;
 }
 
+typedef struct {
+    char ip[64];
+    int port;
+    long start;
+    long end;
+    long long ts;
+} seed_t;
+
+static int parse_seeds(const char *body, char *filename, size_t fncap, long *filesize,
+                       seed_t *seeds, int cap) {
+    const char *p = body;
+    int n = 0;
+    filename[0] = '\0';
+    *filesize = 0;
+    while (*p) {
+        char line[1024];
+        size_t i = 0;
+        while (*p && *p != '\n' && i + 1 < sizeof line) {
+            if (*p != '\r') {
+                line[i++] = *p;
+            }
+            p++;
+        }
+        if (*p == '\n') {
+            p++;
+        }
+        line[i] = '\0';
+        trim_inplace(line);
+        if (line[0] == '\0' || line[0] == '#') {
+            continue;
+        }
+        if (strncmp(line, "Filename:", 9) == 0) {
+            snprintf(filename, fncap, "%s", line + 9);
+            trim_inplace(filename);
+        } else if (strncmp(line, "Filesize:", 9) == 0 || strncmp(line, "Fizesize:", 9) == 0) {
+            *filesize = atol(line + 9);
+        } else if (n < cap) {
+            seed_t s;
+            memset(&s, 0, sizeof s);
+            if (sscanf(line, "%63[^:]:%d:%ld:%ld:%lld",
+                       s.ip, &s.port, &s.start, &s.end, &s.ts) == 5) {
+                seeds[n++] = s;
+            }
+        }
+    }
+    return n;
+}
+
+static int pull_chunk(const char *ip, int port, const char *name, long offset, int size, char *buf) {
+    socket_t s;
+    char req[512];
+    char line[256];
+    int n = 0;
+    s = connect_to(ip, port);
+    if (s == SOCK_INVALID) {
+        return -1;
+    }
+    snprintf(req, sizeof req, "<GET %s %ld %d>\n", name, offset, size);
+    if (send_all(s, req, (int)strlen(req)) < 0 || recv_line(s, line, sizeof line) < 0) {
+        close_socket(s);
+        return -1;
+    }
+    if (sscanf(line, "<REP CHUNK %d>", &n) != 1 || n <= 0 || n > size) {
+        close_socket(s);
+        return -1;
+    }
+    if (recv_all(s, buf, n) < 0) {
+        close_socket(s);
+        return -1;
+    }
+    close_socket(s);
+    return n;
+}
+
+/* After GET, pull the shared file from the newest peer that has each chunk. */
+static void download_from_tracker(const char *body, const char *cache_path) {
+    seed_t seeds[128];
+    char filename[256];
+    long filesize = 0;
+    int n;
+    long off = 0;
+    char path[512];
+    FILE *out;
+
+    n = parse_seeds(body, filename, sizeof filename, &filesize, seeds, 128);
+    if (!safe_name(filename) || filesize < 0) {
+        logmsg("Tracker file has no usable filename\n");
+        return;
+    }
+    if (path_join(path, sizeof path, shared_dir, filename) != 0) {
+        return;
+    }
+    if (filesize == 0 || file_size_of(path) == filesize) {
+        logmsg("File %s is already complete\n", filename);
+        remove(cache_path);
+        return;
+    }
+    out = fopen(path, "wb");
+    if (!out) {
+        logmsg("Cannot create %s\n", path);
+        return;
+    }
+    while (off < filesize) {
+        int want = MAX_CHUNK;
+        int got = -1;
+        int order[128];
+        int norder = 0;
+        int i;
+        char chunk[MAX_CHUNK];
+        if ((long)want > filesize - off) {
+            want = (int)(filesize - off);
+        }
+        for (i = 0; i < n; i++) {
+            int j;
+            if (seeds[i].start > off || seeds[i].end < off + want) {
+                continue;
+            }
+            j = norder;
+            while (j > 0 && seeds[order[j - 1]].ts < seeds[i].ts) {
+                order[j] = order[j - 1];
+                j--;
+            }
+            order[j] = i;
+            norder++;
+        }
+        if (norder == 0) {
+            logmsg("No peer has bytes %ld to %ld of %s\n", off, off + want - 1, filename);
+            break;
+        }
+        for (i = 0; i < norder; i++) {
+            seed_t *s = &seeds[order[i]];
+            logmsg("Downloading %ld to %ld bytes of %s from %s %d\n",
+                   off, off + want - 1, filename, s->ip, s->port);
+            got = pull_chunk(s->ip, s->port, filename, off, want, chunk);
+            if (got == want) {
+                break;
+            }
+            logmsg("Peer %s %d did not send that chunk\n", s->ip, s->port);
+            got = -1;
+        }
+        if (got != want || fwrite(chunk, 1, (size_t)got, out) != (size_t)got) {
+            logmsg("Download of %s stopped at byte %ld\n", filename, off);
+            break;
+        }
+        off += got;
+        updatetracker(filename, 0, (int)off);
+    }
+    fclose(out);
+    if (off == filesize) {
+        remove(cache_path);
+        logmsg("File %s download complete (%ld bytes)\n", filename, filesize);
+    } else {
+        logmsg("Download of %s failed\n", filename);
+    }
+}
+
 static void do_get(const char *line) {
     char name[256] = "";
     char msg[512];
@@ -457,7 +670,7 @@ static void do_get(const char *line) {
     if (!reply) {
         return;
     }
-    snprintf(msg, sizeof msg, "<$GET %s>\n", name);
+    snprintf(msg, sizeof msg, "<GET %s>\n", name);
     n = tracker_exchange(msg, reply, REPLY_CAP);
     if (n < 0) {
         free(reply);
@@ -489,8 +702,9 @@ static void do_get(const char *line) {
         free(body);
         return;
     }
-    free(body);
     logmsg("Saved tracker file to %s (MD5 ok)\n", cache_path);
+    download_from_tracker(body, cache_path);
+    free(body);
 }
 
 static int is_list_command(const char *line) {
@@ -554,6 +768,21 @@ static int handle_command(const char *input) {
             logmsg("Usage: createtracker <file> <size> <description> <md5>\n");
             return 0;
         }
+        {
+            char shared_path[512];
+            long long have;
+            if (!safe_name(filename) ||
+                path_join(shared_path, sizeof shared_path, shared_dir, filename) != 0) {
+                logmsg("createtracker needs a file in the shared folder\n");
+                return 0;
+            }
+            have = file_size_of(shared_path);
+            if (have != (long long)filesize) {
+                logmsg("createtracker requires the full file. Shared size is %lld, not %d\n",
+                       have, filesize);
+                return 0;
+            }
+        }
         createtracker(filename, filesize, description, md5);
         return 0;
     }
@@ -596,6 +825,7 @@ static void print_banner(void) {
     logmsg("Peer ready.\n");
     logmsg("  Tracker: %s:%d\n", tracker_ip, tracker_port);
     logmsg("  Listen port: %d\n", my_port);
+    logmsg("  Address: %s\n", my_ip);
     logmsg("  Shared folder: %s\n", shared_dir);
     logmsg("  Update interval: %d seconds\n", update_interval);
     logmsg("Type help for commands.\n");
@@ -603,6 +833,7 @@ static void print_banner(void) {
 
 int main(int argc, char **argv) {
     net_start();
+    get_local_ip(my_ip, sizeof my_ip);
     if (load_config(argv ? argv[0] : NULL) != 0) {
         return 1;
     }
