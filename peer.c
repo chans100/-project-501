@@ -793,8 +793,8 @@ static int handle_command(const char *input) {
             }
             have = file_size_of(shared_path);
             if (have != (long long)filesize) {
-                logmsg("createtracker requires the full file. Shared size is %lld, not %d\n",
-                       have, filesize);
+                logmsg("createtracker requires the full file. Shared size is %lld, not %d (%s)\n",
+                       have, filesize, shared_path);
                 return 0;
             }
         }

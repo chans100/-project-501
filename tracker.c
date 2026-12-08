@@ -18,7 +18,6 @@
 static char torrent_dir[256] = "torrents";
 static int server_port = 3490;
 static int peer_timeout = 900;
-static char read_msg[MAXLINE];
 static mutex_t track_lock;
 
 static int drop_dead_peers(const char *path, time_t now);
@@ -295,7 +294,6 @@ static void handle_createtracker_req(socket_t sock, const char *request) {
     }
     strcat(path, ".track");
 
-    logmsg(path);
     mutex_lock(&track_lock);
     f = fopen(path, "rb");
     if (f) {
@@ -610,6 +608,8 @@ static int is_list_cmd(const char *msg) {
 }
 
 static void peer_handler(socket_t sock) {
+    char read_msg[MAXLINE];
+
     if (recv_line(sock, read_msg, MAXLINE) < 0) {
         return;
     }

@@ -56,8 +56,17 @@ start_peer() {
     ) &
 }
 
+if command -v make > /dev/null; then
+    MAKE=make
+elif command -v mingw32-make > /dev/null; then
+    MAKE=mingw32-make
+else
+    echo "make was not found" >&2
+    exit 1
+fi
+
 echo "Building..."
-make -f makefile > /dev/null || exit 1
+$MAKE -f makefile > /dev/null || exit 1
 
 # the tracker must not have any tracker files before it starts
 tracker_dir=$(grep -v '^#' sconfig | grep -v '^ *$' | sed -n 2p)
