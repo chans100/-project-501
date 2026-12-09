@@ -20,7 +20,7 @@ static int server_port = 3490;
 static int peer_timeout = 900;
 static mutex_t track_lock;
 
-static int drop_dead_peers(const char *path, time_t now);
+static int drop_dead_peers(const char *path, time_t now, int *gone_ports, int *ngone);
 
 static void send_str(socket_t sock, const char *text) {
     send_all(sock, text, (int)strlen(text));
@@ -241,7 +241,7 @@ static void handle_get_req(socket_t sock, const char *name) {
     }
     track_path(path, sizeof path, name);
     mutex_lock(&track_lock);
-    drop_dead_peers(path, time(NULL));
+    drop_dead_peers(path, time(NULL), NULL, NULL);
     if (read_file_all(path, &data, &len) != 0) {
         mutex_unlock(&track_lock);
         logmsg("GET missing tracker file: %s\n", path);
@@ -331,7 +331,7 @@ static void handle_createtracker_req(socket_t sock, const char *request) {
 }
 
 /* Remove peer lines whose timestamp is older than peer_timeout. Caller holds track_lock. */
-static int drop_dead_peers(const char *path, time_t now) {
+static int drop_dead_peers(const char *path, time_t now, int *gone_ports, int *ngone) {
     FILE *f;
     char headers[32][512];
     int nheader = 0;
@@ -365,6 +365,9 @@ static int drop_dead_peers(const char *path, time_t now) {
         if (sscanf(line, "%63[^:]:%d:%d:%d:%lld",
                    parsed_ip, &parsed_port, &parsed_start, &parsed_end, &parsed_time) == 5) {
             if (now > parsed_time && (now - (time_t)parsed_time) > peer_timeout) {
+                if (gone_ports && ngone && *ngone < 64) {
+                    gone_ports[(*ngone)++] = parsed_port;
+                }
                 removed++;
                 continue;
             }
@@ -421,13 +424,25 @@ static void sweep_dead_peers(void) {
     n = collect_track_names(names, MAX_TRACK_FILES);
     for (i = 0; i < n; i++) {
         char path[512];
-        int dropped;
         if (path_join(path, sizeof path, torrent_dir, names[i]) != 0) {
             continue;
         }
-        dropped = drop_dead_peers(path, now);
-        if (dropped > 0) {
-            logmsg("Dropped %d dead peer(s) from %s\n", dropped, names[i]);
+        {
+            int gone[64];
+            int ngone = 0;
+            int p;
+            int other = 0;
+            drop_dead_peers(path, now, gone, &ngone);
+            for (p = 0; p < ngone; p++) {
+                if (gone[p] == 5001 || gone[p] == 5002) {
+                    logmsg("Peer%d terminated\n", gone[p] - 5000);
+                } else {
+                    other++;
+                }
+            }
+            if (other > 0) {
+                logmsg("Dropped %d dead peer(s) from %s\n", other, names[i]);
+            }
         }
     }
     mutex_unlock(&track_lock);
