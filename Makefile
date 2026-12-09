@@ -4,7 +4,9 @@
 #   cd peer1 && ./peer
 
 CC = gcc
-CFLAGS = -std=gnu11 -Wall -Wextra -O2
+# -Wno-*: netutil.h uses static helpers shared by tracker/peer; only some
+# are used in each file. snprintf into fixed buffers is intentional.
+CFLAGS = -std=gnu11 -Wall -Wextra -O2 -Wno-unused-function -Wno-format-truncation
 EXE =
 PEERS = 1 2 3 4 5 6 7 8 9 10 11 12 13
 
