@@ -269,7 +269,7 @@ static socket_t connect_to(const char *host, int port) {
             }
         }
         set_nonblock(s, 0);
-        set_io_timeout(s, 5000);
+        set_io_timeout(s, 30000);
         break;
     }
     freeaddrinfo(res);

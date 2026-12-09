@@ -361,10 +361,10 @@ THREAD_FN(serve_peer, arg) {
             continue;
         }
 
-        /* One gap between chunks for this whole peer, so parallel download
-           threads cannot finish the large file faster than 1024 * delay. */
+        /* Each connection waits on its own. A shared wait made the seed send
+           one chunk at a time, so part of the large file never left before
+           this peer quit and the download timed out. */
         if (send_delay_ms > 0) {
-            mutex_lock(&send_delay_lock);
             sleep_ms(send_delay_ms);
         }
 
@@ -376,13 +376,7 @@ THREAD_FN(serve_peer, arg) {
         hlen = snprintf(reply, 64, "<REP CHUNK %d>\n", got);
         memmove(reply + hlen, reply + 64, (size_t)got);
         if (send_all(s, reply, hlen + got) < 0) {
-            if (send_delay_ms > 0) {
-                mutex_unlock(&send_delay_lock);
-            }
             break;
-        }
-        if (send_delay_ms > 0) {
-            mutex_unlock(&send_delay_lock);
         }
     }
     close_socket(s);
@@ -916,8 +910,12 @@ static void download_worker_run(download_worker_arg *arg) {
 
             while (worker_choose_seed(job, id, off, want, tried, &conn, &seed, &best,
                                       &generation)) {
+                /* One chunk at a time for this peer, so 1024 chunks at 80 ms
+                   still takes at least 1 minute 20 seconds. */
+                mutex_lock(&send_delay_lock);
                 got = pull_chunk(&conn, seed.ip, seed.port, job->filename, off, want,
                                  chunk);
+                mutex_unlock(&send_delay_lock);
                 if (got == want) {
                     snprintf(from_ip, sizeof from_ip, "%s", seed.ip);
                     from_port = seed.port;
