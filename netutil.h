@@ -42,6 +42,7 @@ typedef HANDLE thread_t;
 #include <signal.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <dirent.h>
 typedef int socket_t;
 #define SOCK_INVALID (-1)
 #define close_socket(s) close(s)

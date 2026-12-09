@@ -118,6 +118,8 @@ static int load_config(const char *argv0) {
     return -1;
 }
 
+static int show_tracker_msgs = 1;   /* set to 0 to hide >> and << lines */
+
 static int tracker_exchange(const char *msg, char *reply, int cap) {
     socket_t s;
     int n = 0;
@@ -130,7 +132,9 @@ static int tracker_exchange(const char *msg, char *reply, int cap) {
         logmsg("Cannot connect to tracker %s:%d\n", tracker_ip, tracker_port);
         return -1;
     }
-    logmsg(">> %s", msg);
+    if (show_tracker_msgs) {
+        logmsg(">> %s", msg);
+    }
     if (send_all(s, msg, (int)strlen(msg)) < 0) {
         close_socket(s);
         return -1;
@@ -144,7 +148,9 @@ static int tracker_exchange(const char *msg, char *reply, int cap) {
     }
     reply[n] = '\0';
     close_socket(s);
-    logmsg("<< %s%s", reply, (n > 0 && reply[n - 1] == '\n') ? "" : "\n");
+    if (show_tracker_msgs) {
+        logmsg("<< %s%s", reply, (n > 0 && reply[n - 1] == '\n') ? "" : "\n");
+    }
     return n;
 }
 
@@ -245,6 +251,13 @@ static int safe_name(const char *name) {
     return strchr(name, '/') == NULL && strchr(name, '\\') == NULL;
 }
 
+/* a file is still downloading if its tracker file is still in the cache folder */
+static int still_downloading(const char *name) {
+    char path[512];
+    snprintf(path, sizeof path, "cache/%s.track", name);
+    return file_size_of(path) >= 0;
+}
+
 static void refresh_shared_files(void) {
 #ifdef _WIN32
     char pattern[512];
@@ -261,7 +274,7 @@ static void refresh_shared_files(void) {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             continue;
         }
-        if (!safe_name(fd.cFileName)) {
+        if (!safe_name(fd.cFileName) || still_downloading(fd.cFileName)) {
             continue;
         }
         if (path_join(path, sizeof path, shared_dir, fd.cFileName) != 0) {
@@ -283,7 +296,7 @@ static void refresh_shared_files(void) {
     while ((ent = readdir(dir)) != NULL) {
         char path[512];
         long long sz;
-        if (!safe_name(ent->d_name)) {
+        if (!safe_name(ent->d_name) || still_downloading(ent->d_name)) {
             continue;
         }
         if (path_join(path, sizeof path, shared_dir, ent->d_name) != 0) {
@@ -551,124 +564,442 @@ static int parse_seeds(const char *body, char *filename, size_t fncap, long *fil
     return n;
 }
 
-static int pull_chunk(const char *ip, int port, const char *name, long offset, int size, char *buf) {
+#define SEGMENT_CHUNKS 64   /* log and send updatetracker once every 64 chunks (64 KB) */
+#define START_SPREAD 6      /* peers start downloading at different sixths of the file */
+#define MAX_TRIES 40        /* how many times to ask the tracker again before giving up */
+
+/* one open connection to the peer we are downloading from.
+   it gets reused for every chunk instead of reconnecting each time */
+typedef struct {
     socket_t s;
+    char ip[64];
+    int port;
+} peer_conn;
+
+static void conn_close(peer_conn *c) {
+    if (c->s != SOCK_INVALID) {
+        close_socket(c->s);
+        c->s = SOCK_INVALID;
+    }
+}
+
+/* asks ip:port for size bytes of name starting at offset.
+   returns how many bytes we got, or -1 if that peer did not send them */
+static int pull_chunk(peer_conn *c, const char *ip, int port, const char *name,
+                      long offset, int size, char *buf) {
     char req[512];
     char line[256];
     int n = 0;
-    s = connect_to(ip, port);
-    if (s == SOCK_INVALID) {
-        return -1;
+
+    if (c->s == SOCK_INVALID || c->port != port || strcmp(c->ip, ip) != 0) {
+        conn_close(c);
+        c->s = connect_to(ip, port);
+        if (c->s == SOCK_INVALID) {
+            return -1;
+        }
+        snprintf(c->ip, sizeof c->ip, "%s", ip);
+        c->port = port;
     }
     snprintf(req, sizeof req, "<GET %s %ld %d>\n", name, offset, size);
-    if (send_all(s, req, (int)strlen(req)) < 0 || recv_line(s, line, sizeof line) < 0) {
-        close_socket(s);
+    if (send_all(c->s, req, (int)strlen(req)) < 0 || recv_line(c->s, line, sizeof line) < 0 ||
+        sscanf(line, "<REP CHUNK %d>", &n) != 1 || n <= 0 || n > size ||
+        recv_all(c->s, buf, n) < 0) {
+        conn_close(c);
         return -1;
     }
-    if (sscanf(line, "<REP CHUNK %d>", &n) != 1 || n <= 0 || n > size) {
-        close_socket(s);
-        return -1;
-    }
-    if (recv_all(s, buf, n) < 0) {
-        close_socket(s);
-        return -1;
-    }
-    close_socket(s);
     return n;
 }
 
-/* After GET, pull the shared file from the newest peer that has each chunk. */
-static void download_from_tracker(const char *body, const char *cache_path) {
-    seed_t seeds[128];
-    char filename[256];
-    long filesize = 0;
-    int n;
-    long off = 0;
-    char path[512];
-    FILE *out;
-
-    n = parse_seeds(body, filename, sizeof filename, &filesize, seeds, 128);
-    if (!safe_name(filename) || filesize < 0) {
-        logmsg("Tracker file has no usable filename\n");
-        return;
-    }
-    if (path_join(path, sizeof path, shared_dir, filename) != 0) {
-        return;
-    }
-    if (filesize == 0 || file_size_of(path) == filesize) {
-        logmsg("File %s is already complete\n", filename);
-        remove(cache_path);
-        return;
-    }
-    out = fopen(path, "wb");
-    if (!out) {
-        logmsg("Cannot create %s\n", path);
-        return;
-    }
-    while (off < filesize) {
-        int want = MAX_CHUNK;
-        int got = -1;
-        int order[128];
-        int norder = 0;
-        int i;
-        char chunk[MAX_CHUNK];
-        if ((long)want > filesize - off) {
-            want = (int)(filesize - off);
-        }
-        for (i = 0; i < n; i++) {
-            int j;
-            if (seeds[i].start > off || seeds[i].end < off + want) {
-                continue;
-            }
-            j = norder;
-            while (j > 0 && seeds[order[j - 1]].ts < seeds[i].ts) {
-                order[j] = order[j - 1];
-                j--;
-            }
-            order[j] = i;
-            norder++;
-        }
-        if (norder == 0) {
-            logmsg("No peer has bytes %ld to %ld of %s\n", off, off + want - 1, filename);
-            break;
-        }
-        for (i = 0; i < norder; i++) {
-            seed_t *s = &seeds[order[i]];
-            logmsg("Downloading %ld to %ld bytes of %s from %s %d\n",
-                   off, off + want - 1, filename, s->ip, s->port);
-            got = pull_chunk(s->ip, s->port, filename, off, want, chunk);
-            if (got == want) {
-                break;
-            }
-            logmsg("Peer %s %d did not send that chunk\n", s->ip, s->port);
-            got = -1;
-        }
-        if (got != want || fwrite(chunk, 1, (size_t)got, out) != (size_t)got) {
-            logmsg("Download of %s stopped at byte %ld\n", filename, off);
-            break;
-        }
-        off += got;
-        updatetracker(filename, 0, (int)off);
-    }
-    fclose(out);
-    if (off == filesize) {
-        remove(cache_path);
-        logmsg("File %s download complete (%ld bytes)\n", filename, filesize);
-    } else {
-        logmsg("Download of %s failed\n", filename);
-    }
-}
-
-static void do_get(const char *line) {
-    char name[256] = "";
+/* sends GET name.track to the tracker, checks the MD5 and saves it in the cache.
+   returns the tracker file text (caller frees it), or NULL if it failed */
+static char *get_tracker_file(const char *name, char *cache_path, size_t cap, int show) {
     char msg[512];
     char *reply;
     char *body = NULL;
     size_t body_len = 0;
     char claimed[40] = "";
     char actual[33];
-    char cache_path[512];
     int n;
+
+    reply = (char *)malloc(REPLY_CAP);
+    if (!reply) {
+        return NULL;
+    }
+    snprintf(msg, sizeof msg, "<GET %s>\n", name);
+    show_tracker_msgs = show;
+    n = tracker_exchange(msg, reply, REPLY_CAP);
+    show_tracker_msgs = 1;
+    if (n < 0) {
+        free(reply);
+        return NULL;
+    }
+    if (strstr(reply, "ferr") != NULL && strstr(reply, "REP GET BEGIN") == NULL) {
+        logmsg("GET failed for %s\n", name);
+        free(reply);
+        return NULL;
+    }
+    if (extract_get_body(reply, &body, &body_len, claimed, sizeof claimed) != 0) {
+        logmsg("Malformed GET reply for %s\n", name);
+        free(reply);
+        return NULL;
+    }
+    free(reply);
+
+    md5_buffer(body, body_len, actual);
+    if (claimed[0] && strcmp(claimed, actual) != 0) {
+        logmsg("GET MD5 mismatch for %s (got %s, expected %s)\n", name, actual, claimed);
+        free(body);
+        return NULL;
+    }
+
+    ensure_dir("cache");
+    if (path_join(cache_path, cap, "cache", name) != 0 ||
+        write_file_all(cache_path, body, body_len) != 0) {
+        logmsg("Cannot save tracker file to cache\n");
+        free(body);
+        return NULL;
+    }
+    if (show) {
+        logmsg("Saved tracker file to %s (MD5 ok)\n", cache_path);
+    }
+    return body;
+}
+
+/* reads the "MD5:" line of a tracker file */
+static void parse_md5(const char *body, char *out) {
+    const char *p = strstr(body, "MD5:");
+    out[0] = '\0';
+    if (p) {
+        sscanf(p + 4, "%32s", out);
+    }
+}
+
+/* After GET, download the file from the peers listed in the tracker file.
+ *
+ * Each peer starts at a different part of the file (picked from its port number)
+ * and wraps around at the end. That way, while the seed is still up, the peers
+ * downloading at the same time grab different parts, and the whole file ends up
+ * spread over them even if the seed leaves early. If no peer we know of can send
+ * the next chunk, we ask the tracker for a new tracker file and try again. */
+static void download_from_tracker(const char *track_name, char *body, const char *cache_path) {
+    seed_t seeds[128];
+    char filename[256];
+    char md5[40];
+    char path[512];
+    char chunk[MAX_CHUNK];
+    char rec_path[512];
+    unsigned char *have;     /* have[k] is 1 once chunk k is saved */
+    FILE *rec;               /* cache/<file>.rec, one '0' or '1' per chunk, so we can resume */
+    long filesize = 0;
+    long total;
+    long first;
+    long done = 0;
+    long pos = 0;
+    long seg_off;
+    int nseeds;
+    int tries = 0;
+    FILE *out;
+    peer_conn conn;
+
+    conn.s = SOCK_INVALID;
+    nseeds = parse_seeds(body, filename, sizeof filename, &filesize, seeds, 128);
+    parse_md5(body, md5);
+    if (!safe_name(filename) || filesize <= 0 ||
+        path_join(path, sizeof path, shared_dir, filename) != 0) {
+        logmsg("Tracker file has no usable filename\n");
+        free(body);
+        return;
+    }
+    if (file_size_of(path) == filesize) {
+        char actual[33];
+        long long sz;
+        if (md5[0] == '\0' || (md5_file(path, actual, &sz) == 0 && strcmp(actual, md5) == 0)) {
+            logmsg("File %s is already complete\n", filename);
+            remove(cache_path);
+            free(body);
+            return;
+        }
+    }
+
+    out = fopen(path, "r+b");
+    if (!out) {
+        out = fopen(path, "w+b");
+    }
+    if (!out) {
+        logmsg("Cannot create %s\n", path);
+        free(body);
+        return;
+    }
+
+    total = (filesize + MAX_CHUNK - 1) / MAX_CHUNK;
+    first = ((my_port % START_SPREAD) * total) / START_SPREAD;
+    have = (unsigned char *)calloc((size_t)total, 1);
+    if (!have) {
+        fclose(out);
+        free(body);
+        return;
+    }
+
+    /* resume (idea from Rene's version): if a record from an earlier run
+       matches this file, skip the chunks we already saved */
+    snprintf(rec_path, sizeof rec_path, "cache/%s.rec", filename);
+    rec = NULL;
+    if (file_size_of(rec_path) == total) {
+        rec = fopen(rec_path, "r+b");
+    }
+    if (rec) {
+        long i;
+        for (i = 0; i < total; i++) {
+            if (fgetc(rec) == '1') {
+                have[i] = 1;
+                done++;
+            }
+        }
+        if (done > 0) {
+            logmsg("Resuming %s: %ld of %ld chunks already saved\n", filename, done, total);
+        }
+    } else {
+        long i;
+        rec = fopen(rec_path, "w+b");
+        for (i = 0; rec && i < total; i++) {
+            fputc('0', rec);
+        }
+    }
+    if (rec) {
+        fflush(rec);
+    }
+    seg_off = first * MAX_CHUNK;
+
+    while (done < total) {
+        long k;
+        while (have[(first + pos) % total]) {
+            pos++;
+        }
+        k = (first + pos) % total;
+        long off = k * MAX_CHUNK;
+        int want = (filesize - off > MAX_CHUNK) ? MAX_CHUNK : (int)(filesize - off);
+        int tried[128];
+        int got = -1;
+        int best;
+        int i;
+
+        /* try peers that have this chunk. keep using the peer we are already
+           connected to if it has it, otherwise the one with the newest timestamp */
+        memset(tried, 0, sizeof tried);
+        for (;;) {
+            best = -1;
+            for (i = 0; i < nseeds; i++) {
+                seed_t *sd = &seeds[i];
+                if (tried[i] || sd->start > off || sd->end < off + want) {
+                    continue;
+                }
+                if (sd->port == my_port && strcmp(sd->ip, my_ip) == 0) {
+                    continue;
+                }
+                if (conn.s != SOCK_INVALID && sd->port == conn.port && strcmp(sd->ip, conn.ip) == 0) {
+                    best = i;
+                    break;
+                }
+                if (best < 0 || sd->ts > seeds[best].ts) {
+                    best = i;
+                }
+            }
+            if (best < 0) {
+                break;
+            }
+            got = pull_chunk(&conn, seeds[best].ip, seeds[best].port, filename, off, want, chunk);
+            if (got == want) {
+                break;
+            }
+            logmsg("Peer %s %d did not send bytes %ld to %ld, trying another peer\n",
+                   seeds[best].ip, seeds[best].port, off, off + want - 1);
+            tried[best] = 1;
+            got = -1;
+        }
+
+        if (got != want) {
+            char *newer;
+            tries++;
+            if (tries > MAX_TRIES) {
+                logmsg("Giving up on %s at byte %ld\n", filename, off);
+                break;
+            }
+            if (tries == 1) {
+                logmsg("No peer can send bytes %ld to %ld of %s yet, asking the tracker again\n",
+                       off, off + want - 1, filename);
+            }
+            conn_close(&conn);
+            sleep_ms(3000);
+            newer = get_tracker_file(track_name, (char *)cache_path, 512, 0);
+            if (newer) {
+                free(body);
+                body = newer;
+                nseeds = parse_seeds(body, filename, sizeof filename, &filesize, seeds, 128);
+            }
+            continue;
+        }
+        tries = 0;
+
+        if (fseek(out, off, SEEK_SET) != 0 || fwrite(chunk, 1, (size_t)got, out) != (size_t)got) {
+            logmsg("Cannot write to %s\n", path);
+            break;
+        }
+        fflush(out);
+        have[k] = 1;
+        done++;
+        pos++;
+        if (rec) {
+            fseek(rec, k, SEEK_SET);
+            fputc('1', rec);
+            fflush(rec);
+        }
+
+        /* every 64 chunks (and at the end of the file) print what we got
+           and tell the tracker so other peers can download it from us */
+        if (done % SEGMENT_CHUNKS == 0 || k == total - 1 || done == total) {
+            /* we tell the tracker the chunks we have in a row starting from "first" */
+            long have_end = first;
+            while (have_end < total && have[have_end]) {
+                have_end++;
+            }
+            logmsg("Downloading %ld to %ld bytes of %s from %s %d\n",
+                   seg_off, off + got - 1, filename, conn.ip, conn.port);
+            if (done == total) {
+                updatetracker(filename, 0, (int)filesize);
+            } else if (have_end > first) {
+                long end_byte = have_end * MAX_CHUNK;
+                if (end_byte > filesize) {
+                    end_byte = filesize;
+                }
+                updatetracker(filename, (int)(first * MAX_CHUNK), (int)end_byte);
+            }
+            seg_off = ((k + 1) % total) * MAX_CHUNK;
+        }
+    }
+    conn_close(&conn);
+    fclose(out);
+    if (rec) {
+        fclose(rec);
+    }
+    free(have);
+
+    if (done == total) {
+        char actual[33];
+        long long sz;
+        if (md5[0] && (md5_file(path, actual, &sz) != 0 || strcmp(actual, md5) != 0)) {
+            logmsg("File %s finished but the MD5 does not match\n", filename);
+        } else {
+            remove(cache_path);
+            remove(rec_path);
+            logmsg("File %s download complete (%ld bytes, MD5 ok)\n", filename, filesize);
+        }
+    } else {
+        logmsg("Download of %s did not finish, it will resume later\n", filename);
+    }
+    free(body);
+}
+
+/* only one thread downloads a given file at a time (from Rene's version) */
+static mutex_t active_lock;
+static char active_names[8][256];
+
+static int start_active(const char *name) {
+    int i;
+    int slot = -1;
+    mutex_lock(&active_lock);
+    for (i = 0; i < 8; i++) {
+        if (strcmp(active_names[i], name) == 0) {
+            mutex_unlock(&active_lock);
+            return 0;
+        }
+        if (active_names[i][0] == '\0' && slot < 0) {
+            slot = i;
+        }
+    }
+    if (slot >= 0) {
+        snprintf(active_names[slot], 256, "%s", name);
+    }
+    mutex_unlock(&active_lock);
+    return slot >= 0;
+}
+
+static void end_active(const char *name) {
+    int i;
+    mutex_lock(&active_lock);
+    for (i = 0; i < 8; i++) {
+        if (strcmp(active_names[i], name) == 0) {
+            active_names[i][0] = '\0';
+        }
+    }
+    mutex_unlock(&active_lock);
+}
+
+/* gets name.track (from the tracker, or the cached copy if the tracker is down)
+   and downloads the file */
+static void get_and_download(const char *name, int show) {
+    char cache_path[512];
+    char *body;
+
+    if (!start_active(name)) {
+        logmsg("%s is already being downloaded\n", name);
+        return;
+    }
+    body = get_tracker_file(name, cache_path, sizeof cache_path, show);
+    if (!body) {
+        size_t len;
+        if (path_join(cache_path, sizeof cache_path, "cache", name) != 0 ||
+            read_file_all(cache_path, &body, &len) != 0) {
+            end_active(name);
+            return;
+        }
+        logmsg("Using the cached tracker file for %s\n", name);
+    }
+    download_from_tracker(name, body, cache_path);   /* frees body */
+    end_active(name);
+}
+
+/* resume (from Rene's version): any tracker file still in the cache folder
+   means that download never finished, so pick it up again. runs when the
+   peer starts and then every update interval */
+THREAD_FN(resume_thread, arg) {
+    (void)arg;
+    for (;;) {
+#ifdef _WIN32
+        WIN32_FIND_DATAA fd;
+        HANDLE h = FindFirstFileA("cache\\*.track", &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                logmsg("Unfinished download found: %s\n", fd.cFileName);
+                get_and_download(fd.cFileName, 0);
+            } while (FindNextFileA(h, &fd));
+            FindClose(h);
+        }
+#else
+        DIR *dir = opendir("cache");
+        if (dir) {
+            char names[32][256];
+            int n = 0;
+            int i;
+            struct dirent *ent;
+            while ((ent = readdir(dir)) != NULL && n < 32) {
+                if (ends_with(ent->d_name, ".track") && safe_name(ent->d_name)) {
+                    snprintf(names[n++], 256, "%s", ent->d_name);
+                }
+            }
+            closedir(dir);
+            for (i = 0; i < n; i++) {
+                logmsg("Unfinished download found: %s\n", names[i]);
+                get_and_download(names[i], 0);
+            }
+        }
+#endif
+        sleep_ms(update_interval * 1000);
+    }
+    THREAD_RETURN;
+}
+
+static void do_get(const char *line) {
+    char name[256] = "";
 
     if (sscanf(line, "%*s %255s", name) != 1 || name[0] == '\0') {
         logmsg("Usage: get <filename.track>\n");
@@ -680,46 +1011,7 @@ static void do_get(const char *line) {
             memcpy(name + len, ".track", 7);
         }
     }
-
-    reply = (char *)malloc(REPLY_CAP);
-    if (!reply) {
-        return;
-    }
-    snprintf(msg, sizeof msg, "<GET %s>\n", name);
-    n = tracker_exchange(msg, reply, REPLY_CAP);
-    if (n < 0) {
-        free(reply);
-        return;
-    }
-    if (strstr(reply, "ferr") != NULL && strstr(reply, "REP GET BEGIN") == NULL) {
-        logmsg("GET failed for %s\n", name);
-        free(reply);
-        return;
-    }
-    if (extract_get_body(reply, &body, &body_len, claimed, sizeof claimed) != 0) {
-        logmsg("Malformed GET reply for %s\n", name);
-        free(reply);
-        return;
-    }
-    free(reply);
-
-    md5_buffer(body, body_len, actual);
-    if (claimed[0] && strcmp(claimed, actual) != 0) {
-        logmsg("GET MD5 mismatch for %s (got %s, expected %s)\n", name, actual, claimed);
-        free(body);
-        return;
-    }
-
-    ensure_dir("cache");
-    if (path_join(cache_path, sizeof cache_path, "cache", name) != 0 ||
-        write_file_all(cache_path, body, body_len) != 0) {
-        logmsg("Cannot save tracker file to cache\n");
-        free(body);
-        return;
-    }
-    logmsg("Saved tracker file to %s (MD5 ok)\n", cache_path);
-    download_from_tracker(body, cache_path);
-    free(body);
+    get_and_download(name, 1);
 }
 
 static int is_list_command(const char *line) {
@@ -856,6 +1148,7 @@ int main(int argc, char **argv) {
     ensure_dir(shared_dir);
     ensure_dir("cache");
     mutex_init(&refresh_lock);
+    mutex_init(&active_lock);
 
     if (argc > 1) {
         char line[1024] = "";
@@ -882,6 +1175,9 @@ int main(int argc, char **argv) {
             thread_detach(t);
         } else {
             logmsg("Could not start the listen thread\n");
+        }
+        if (thread_start(&t, resume_thread, NULL)) {
+            thread_detach(t);
         }
         if (thread_start(&t, refresh_thread, NULL)) {
             thread_detach(t);
