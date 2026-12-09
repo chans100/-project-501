@@ -465,6 +465,8 @@ static void handle_updatetracker_req(socket_t sock, const char *request) {
     int npeers = 0;
     int i;
     int found = 0;
+    int already_full = 0;
+    int filesize = -1;
     time_t now;
     int failed;
 
@@ -523,6 +525,12 @@ static void handle_updatetracker_req(socket_t sock, const char *request) {
     }
     fclose(f);
 
+    for (i = 0; i < nheader; i++) {
+        if (strncmp(headers[i], "Filesize:", 9) == 0 || strncmp(headers[i], "Fizesize:", 9) == 0) {
+            filesize = atoi(headers[i] + 9);
+        }
+    }
+
     now = time(NULL);
     i = 0;
     while (i < npeers) {
@@ -538,6 +546,7 @@ static void handle_updatetracker_req(socket_t sock, const char *request) {
             continue;
         }
         if (strcmp(peer_ip[i], ip) == 0 && peer_port[i] == port) {
+            already_full = (filesize > 0 && peer_start[i] == 0 && peer_end[i] >= filesize);
             peer_start[i] = start_byte;
             peer_end[i] = end_byte;
             peer_time[i] = (long long)now;
@@ -592,6 +601,9 @@ static void handle_updatetracker_req(socket_t sock, const char *request) {
     }
 
     mutex_unlock(&track_lock);
+    if (filesize > 0 && start_byte == 0 && end_byte >= filesize && !already_full) {
+        logmsg("downloaded %s %s %d\n", filename, ip, port);
+    }
     snprintf(reply, sizeof reply, "<updatetracker %s succ>\n", filename);
     send_str(sock, reply);
 }
