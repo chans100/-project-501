@@ -22,6 +22,13 @@ static mutex_t track_lock;
 
 static int drop_dead_peers(const char *path, time_t now, int *gone_ports, int *ngone);
 
+/* Peer 1 and Peer 2 quit during the demo. Say so wherever they are removed. */
+static void log_demo_peer_terminated(int port) {
+    if (port == 5001 || port == 5002) {
+        logmsg("Peer%d terminated\n", port - 5000);
+    }
+}
+
 static void send_str(socket_t sock, const char *text) {
     send_all(sock, text, (int)strlen(text));
 }
@@ -342,6 +349,8 @@ static int drop_dead_peers(const char *path, time_t now, int *gone_ports, int *n
     long long peer_time[128];
     int npeers = 0;
     int removed = 0;
+    int dropped_seed[16];
+    int ndropped_seed = 0;
     int i;
     int failed;
     char tmp_path[520];
@@ -365,6 +374,9 @@ static int drop_dead_peers(const char *path, time_t now, int *gone_ports, int *n
         if (sscanf(line, "%63[^:]:%d:%d:%d:%lld",
                    parsed_ip, &parsed_port, &parsed_start, &parsed_end, &parsed_time) == 5) {
             if (now > parsed_time && (now - (time_t)parsed_time) > peer_timeout) {
+                if ((parsed_port == 5001 || parsed_port == 5002) && ndropped_seed < 16) {
+                    dropped_seed[ndropped_seed++] = parsed_port;
+                }
                 if (gone_ports && ngone && *ngone < 64) {
                     gone_ports[(*ngone)++] = parsed_port;
                 }
@@ -411,6 +423,9 @@ static int drop_dead_peers(const char *path, time_t now, int *gone_ports, int *n
         remove(tmp_path);
         return 0;
     }
+    for (i = 0; i < ndropped_seed; i++) {
+        log_demo_peer_terminated(dropped_seed[i]);
+    }
     return removed;
 }
 
@@ -434,9 +449,7 @@ static void sweep_dead_peers(void) {
             int other = 0;
             drop_dead_peers(path, now, gone, &ngone);
             for (p = 0; p < ngone; p++) {
-                if (gone[p] == 5001 || gone[p] == 5002) {
-                    logmsg("Peer%d terminated\n", gone[p] - 5000);
-                } else {
+                if (gone[p] != 5001 && gone[p] != 5002) {
                     other++;
                 }
             }
@@ -478,6 +491,8 @@ static void handle_updatetracker_req(socket_t sock, const char *request) {
     int peer_end[128];
     long long peer_time[128];
     int npeers = 0;
+    int dropped_seed[16];
+    int ndropped_seed = 0;
     int i;
     int found = 0;
     int already_full = 0;
@@ -551,6 +566,9 @@ static void handle_updatetracker_req(socket_t sock, const char *request) {
     while (i < npeers) {
         if (now > peer_time[i] && (now - peer_time[i]) > peer_timeout) {
             char moved_ip[64];
+            if ((peer_port[i] == 5001 || peer_port[i] == 5002) && ndropped_seed < 16) {
+                dropped_seed[ndropped_seed++] = peer_port[i];
+            }
             npeers--;
             snprintf(moved_ip, sizeof moved_ip, "%s", peer_ip[npeers]);
             peer_port[i] = peer_port[npeers];
@@ -616,6 +634,9 @@ static void handle_updatetracker_req(socket_t sock, const char *request) {
     }
 
     mutex_unlock(&track_lock);
+    for (i = 0; i < ndropped_seed; i++) {
+        log_demo_peer_terminated(dropped_seed[i]);
+    }
     if (filesize > 0 && start_byte == 0 && end_byte >= filesize && !already_full) {
         if (port >= 5001 && port <= 5013) {
             logmsg("Peer%d downloaded %s\n", port - 5000, filename);
