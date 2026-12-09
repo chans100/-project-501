@@ -651,7 +651,8 @@ static void conn_close(peer_conn *c) {
 }
 
 /* asks ip:port for size bytes of name starting at offset.
-   returns how many bytes we got, or -1 if that peer did not send them */
+   returns how many bytes we got.
+   -2 means this peer is unreachable, -1 means it answered but did not have the chunk. */
 static int pull_chunk(peer_conn *c, const char *ip, int port, const char *name,
                       long offset, int size, char *buf) {
     char req[512];
@@ -662,17 +663,23 @@ static int pull_chunk(peer_conn *c, const char *ip, int port, const char *name,
         conn_close(c);
         c->s = connect_to(ip, port);
         if (c->s == SOCK_INVALID) {
-            return -1;
+            return -2;
         }
         snprintf(c->ip, sizeof c->ip, "%s", ip);
         c->port = port;
     }
     snprintf(req, sizeof req, "<GET %s %ld %d>\n", name, offset, size);
-    if (send_all(c->s, req, (int)strlen(req)) < 0 || recv_line(c->s, line, sizeof line) < 0 ||
-        sscanf(line, "<REP CHUNK %d>", &n) != 1 || n <= 0 || n > size ||
-        recv_all(c->s, buf, n) < 0) {
+    if (send_all(c->s, req, (int)strlen(req)) < 0 || recv_line(c->s, line, sizeof line) < 0) {
+        conn_close(c);
+        return -2;
+    }
+    if (sscanf(line, "<REP CHUNK %d>", &n) != 1 || n <= 0 || n > size) {
         conn_close(c);
         return -1;
+    }
+    if (recv_all(c->s, buf, n) < 0) {
+        conn_close(c);
+        return -2;
     }
     return n;
 }
@@ -762,12 +769,37 @@ typedef struct {
     mutex_t announce_lock;    /* keeps tracker range updates in increasing order */
     char worker_ip[MAX_DOWNLOAD_WORKERS][64];
     int worker_port[MAX_DOWNLOAD_WORKERS];
+    char down_ip[32][64];
+    int down_port[32];
+    int ndown;
 } download_job;
 
 typedef struct {
     download_job *job;
     int id;
 } download_worker_arg;
+
+static int peer_marked_down(download_job *job, const char *ip, int port) {
+    int i;
+    for (i = 0; i < job->ndown; i++) {
+        if (job->down_port[i] == port && strcmp(job->down_ip[i], ip) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Peers 1 and 2 stay listed for 15 minutes after they quit.
+   Skip a peer that stopped answering so the others can finish. */
+static void mark_seed_down(download_job *job, const char *ip, int port) {
+    mutex_lock(&job->lock);
+    if (job->ndown < 32 && !peer_marked_down(job, ip, port)) {
+        snprintf(job->down_ip[job->ndown], 64, "%s", ip);
+        job->down_port[job->ndown] = port;
+        job->ndown++;
+    }
+    mutex_unlock(&job->lock);
+}
 
 static int worker_choose_seed(download_job *job, int worker_id, long off, int want,
                               const int *tried, peer_conn *conn, seed_t *chosen,
@@ -786,7 +818,8 @@ static int worker_choose_seed(download_job *job, int worker_id, long off, int wa
         int j;
 
         /* end is exclusive in tracker entries (0:filesize covers the whole file) */
-        if (tried[i] || sd->start > off || sd->end < off + want ||
+        if (tried[i] || peer_marked_down(job, sd->ip, sd->port) ||
+            sd->start > off || sd->end < off + want ||
             (sd->port == my_port && strcmp(sd->ip, my_ip) == 0)) {
             continue;
         }
@@ -973,6 +1006,9 @@ static void download_worker_run(download_worker_arg *arg) {
                     from_port = seed.port;
                     break;
                 }
+                if (got == -2) {
+                    mark_seed_down(job, seed.ip, seed.port);
+                }
                 tried[best] = 1;
                 worker_release_seed(job, id, &seed);
                 got = -1;
@@ -982,7 +1018,7 @@ static void download_worker_run(download_worker_arg *arg) {
             }
             tries++;
             worker_refresh_seeds(job, generation);
-            sleep_ms(3000);
+            sleep_ms(1000);
         }
 
         mutex_lock(&job->lock);

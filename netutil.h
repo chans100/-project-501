@@ -253,7 +253,7 @@ static socket_t connect_to(const char *host, int port) {
                 continue;
             }
 #endif
-            if (!wait_writable(s, 3000)) {
+            if (!wait_writable(s, 1000)) {
                 close_socket(s);
                 s = SOCK_INVALID;
                 continue;
