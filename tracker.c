@@ -225,6 +225,7 @@ static void handle_list_req(socket_t sock) {
     }
     mutex_unlock(&track_lock);
     send_str(sock, "<REP LIST END>\n");
+    logmsg("LIST %d\n", n);
 }
 
 static void handle_get_req(socket_t sock, const char *name) {
@@ -297,6 +298,7 @@ static void handle_createtracker_req(socket_t sock, const char *request) {
     if (f) {
         fclose(f);
         mutex_unlock(&track_lock);
+        logmsg("createtracker %s already exists\n", filename);
         send_str(sock, "<createtracker ferr>\n");
         return;
     }
@@ -324,6 +326,7 @@ static void handle_createtracker_req(socket_t sock, const char *request) {
     }
 
     mutex_unlock(&track_lock);
+    logmsg("createtracker %s %s %d\n", filename, ip, port);
     send_str(sock, "<createtracker succ>\n");
 }
 
