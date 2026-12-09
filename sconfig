@@ -3,4 +3,6 @@
 # Folder where tracker files are stored.
 torrents
 # Drop a peer that has not sent updatetracker for this many seconds.
-900
+# Peers 1 and 2 quit just after 90 seconds and do not update again, so this
+# prints "Peer1 terminated" and "Peer2 terminated" during the demo.
+110
