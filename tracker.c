@@ -225,7 +225,6 @@ static void handle_list_req(socket_t sock) {
     }
     mutex_unlock(&track_lock);
     send_str(sock, "<REP LIST END>\n");
-    logmsg("list request handled (%d files).\n", n);
 }
 
 static void handle_get_req(socket_t sock, const char *name) {
@@ -266,7 +265,6 @@ static void handle_get_req(socket_t sock, const char *name) {
     snprintf(endline, sizeof endline, "<REP GET END %s>\n", md5);
     send_str(sock, endline);
     free(data);
-    logmsg("GET %s (%zu bytes)\n", name, len);
 }
 
 static void handle_createtracker_req(socket_t sock, const char *request) {
@@ -617,7 +615,6 @@ static void peer_handler(socket_t sock) {
     if (read_msg[0] == '\0') {
         return;
     }
-    logmsg("request: %s\n", read_msg);
     if (is_list_cmd(read_msg)) {
         handle_list_req(sock);
     } else if (cmd_is(read_msg, "get")) {
