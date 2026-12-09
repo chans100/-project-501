@@ -17,6 +17,9 @@ static int my_port = 5001;
 static char my_ip[64] = "127.0.0.1";
 static char shared_dir[256] = "shared";
 static int send_delay_ms = 0;   /* wait before sending each chunk, from serverThreadConfig.cfg */
+static int demo_quiet = 0;      /* PEER_DEMO=1: print only the lines the demo asks for */
+static mutex_t print_lock;
+static mutex_t send_delay_lock;
 
 static int load_key_file(const char *path, char lines[][256], int max_lines) {
     FILE *f = fopen(path, "r");
@@ -157,7 +160,10 @@ static void refresh_shared_files(void);
 
 static void do_list(void) {
     char reply[REPLY_CAP];
-    tracker_exchange("<REQ LIST>\n", reply, (int)sizeof reply, 1);
+    if (demo_quiet) {
+        logmsg("LIST\n");
+    }
+    tracker_exchange("<REQ LIST>\n", reply, (int)sizeof reply, demo_quiet ? 0 : 1);
 }
 
 static void createtracker(char *filename, int filesize, char *description, char *md5) {
@@ -167,7 +173,13 @@ static void createtracker(char *filename, int filesize, char *description, char 
     snprintf(msg, sizeof msg,
              "<createtracker %s %d %s %s %s %d>\n",
              filename, filesize, description, md5, my_ip, my_port);
-    tracker_exchange(msg, reply, (int)sizeof reply, 1);
+    if (demo_quiet) {
+        logmsg("createtracker %s %d %s %s\n", filename, filesize, description, md5);
+    }
+    tracker_exchange(msg, reply, (int)sizeof reply, demo_quiet ? 0 : 1);
+    if (demo_quiet && strstr(reply, "succ") == NULL) {
+        logmsg("createtracker %s failed\n", filename);
+    }
     if (strstr(reply, "succ") != NULL) {
         remember_refresh(filename, 0, filesize);
     }
@@ -225,7 +237,9 @@ static void updatetracker(char *filename, int start, int end) {
 /* Re-send the last successful range for each file every update_interval seconds. */
 THREAD_FN(refresh_thread, arg) {
     (void)arg;
-    logmsg("updatetracker refresh every %d seconds\n", update_interval);
+    if (!demo_quiet) {
+        logmsg("updatetracker refresh every %d seconds\n", update_interval);
+    }
     for (;;) {
         refresh_entry copy[MAX_REFRESH];
         int n;
@@ -239,7 +253,9 @@ THREAD_FN(refresh_thread, arg) {
         mutex_unlock(&refresh_lock);
         refresh_shared_files();
         for (i = 0; i < n; i++) {
-            logmsg("Periodic updatetracker %s %d-%d\n", copy[i].filename, copy[i].start, copy[i].end);
+            if (!demo_quiet) {
+                logmsg("Periodic updatetracker %s %d-%d\n", copy[i].filename, copy[i].start, copy[i].end);
+            }
             updatetracker(copy[i].filename, copy[i].start, copy[i].end);
         }
     }
@@ -345,9 +361,10 @@ THREAD_FN(serve_peer, arg) {
             continue;
         }
 
-        /* slow down uploads on purpose. on one machine a big file would
-           finish instantly, and the demo needs it to take over 1 min 20 secs */
+        /* One gap between chunks for this whole peer, so parallel download
+           threads cannot finish the large file faster than 1024 * delay. */
         if (send_delay_ms > 0) {
+            mutex_lock(&send_delay_lock);
             sleep_ms(send_delay_ms);
         }
 
@@ -359,7 +376,13 @@ THREAD_FN(serve_peer, arg) {
         hlen = snprintf(reply, 64, "<REP CHUNK %d>\n", got);
         memmove(reply + hlen, reply + 64, (size_t)got);
         if (send_all(s, reply, hlen + got) < 0) {
+            if (send_delay_ms > 0) {
+                mutex_unlock(&send_delay_lock);
+            }
             break;
+        }
+        if (send_delay_ms > 0) {
+            mutex_unlock(&send_delay_lock);
         }
     }
     close_socket(s);
@@ -373,7 +396,9 @@ THREAD_FN(listen_thread, arg) {
         logmsg("Cannot listen on port %d, is another peer using it?\n", my_port);
         THREAD_RETURN;
     }
-    logmsg("Listening for other peers on port %d\n", my_port);
+    if (!demo_quiet) {
+        logmsg("Listening for other peers on port %d\n", my_port);
+    }
 
     for (;;) {
         struct sockaddr_in from;
@@ -383,7 +408,9 @@ THREAD_FN(listen_thread, arg) {
         if (c == SOCK_INVALID) {
             continue;
         }
-        logmsg("Peer %s connected\n", inet_ntoa(from.sin_addr));
+        if (!demo_quiet) {
+            logmsg("Peer %s connected\n", inet_ntoa(from.sin_addr));
+        }
         if (!thread_start(&t, serve_peer, (void *)(intptr_t)c)) {
             logmsg("Could not start a thread for that peer\n");
             close_socket(c);
@@ -877,6 +904,10 @@ static void download_worker_run(download_worker_arg *arg) {
 
         off = k * MAX_CHUNK;
         want = (job->filesize - off > MAX_CHUNK) ? MAX_CHUNK : (int)(job->filesize - off);
+        {
+        char from_ip[64];
+        int from_port = 0;
+        from_ip[0] = '\0';
         while (tries < MAX_TRIES && got != want) {
             int tried[128] = {0};
             int generation = 0;
@@ -888,6 +919,8 @@ static void download_worker_run(download_worker_arg *arg) {
                 got = pull_chunk(&conn, seed.ip, seed.port, job->filename, off, want,
                                  chunk);
                 if (got == want) {
+                    snprintf(from_ip, sizeof from_ip, "%s", seed.ip);
+                    from_port = seed.port;
                     break;
                 }
                 tried[best] = 1;
@@ -933,7 +966,12 @@ static void download_worker_run(download_worker_arg *arg) {
         job->claimed[k] = 0;
         job->done++;
         mutex_unlock(&job->lock);
+        mutex_lock(&print_lock);
+        logmsg("downloading %ld to %ld bytes of %s from %s %d\n",
+               off, off + got, job->filename, from_ip, from_port);
+        mutex_unlock(&print_lock);
         announce_download_range(job);
+        }
     }
     mutex_lock(&job->lock);
     job->worker_ip[id][0] = '\0';
@@ -978,7 +1016,9 @@ static void download_from_tracker(const char *track_name, char *body, const char
         long long sz;
         if (md5[0] == '\0' ||
             (md5_file(job.path, actual, &sz) == 0 && strcmp(actual, md5) == 0)) {
-            logmsg("File %s is already complete\n", filename);
+            if (!demo_quiet) {
+                logmsg("File %s is already complete\n", filename);
+            }
             remove(cache_path);
             free(body);
             return;
@@ -1028,7 +1068,7 @@ static void download_from_tracker(const char *track_name, char *body, const char
                 job.done++;
             }
         }
-        if (job.done > 0) {
+        if (job.done > 0 && !demo_quiet) {
             logmsg("Resuming %s: %ld of %ld chunks already saved\n",
                    filename, job.done, job.total);
         }
@@ -1067,7 +1107,7 @@ static void download_from_tracker(const char *track_name, char *body, const char
     }
 
     if (job.done == job.total) {
-        updatetracker(job.filename, 0, (int)job.filesize);
+        updatetracker_ex(job.filename, 0, (int)job.filesize, 0);
     }
     fclose(job.out);
     if (job.rec) {
@@ -1084,7 +1124,9 @@ static void download_from_tracker(const char *track_name, char *body, const char
         } else {
             remove(cache_path);
             remove(rec_path);
-            logmsg("File %s download complete (%ld bytes, MD5 ok)\n", filename, job.filesize);
+            if (!demo_quiet) {
+                logmsg("File %s download complete (%ld bytes, MD5 ok)\n", filename, job.filesize);
+            }
         }
     } else {
         logmsg("Download of %s did not finish, it will resume later\n", filename);
@@ -1162,7 +1204,9 @@ THREAD_FN(resume_thread, arg) {
         HANDLE h = FindFirstFileA("cache\\*.track", &fd);
         if (h != INVALID_HANDLE_VALUE) {
             do {
-                logmsg("Unfinished download found: %s\n", fd.cFileName);
+                if (!demo_quiet) {
+                    logmsg("Unfinished download found: %s\n", fd.cFileName);
+                }
                 get_and_download(fd.cFileName, 0);
             } while (FindNextFileA(h, &fd));
             FindClose(h);
@@ -1181,7 +1225,9 @@ THREAD_FN(resume_thread, arg) {
             }
             closedir(dir);
             for (i = 0; i < n; i++) {
-                logmsg("Unfinished download found: %s\n", names[i]);
+                if (!demo_quiet) {
+                    logmsg("Unfinished download found: %s\n", names[i]);
+                }
                 get_and_download(names[i], 0);
             }
         }
@@ -1204,7 +1250,16 @@ static void do_get(const char *line) {
             memcpy(name + len, ".track", 7);
         }
     }
-    get_and_download(name, 1);
+    if (demo_quiet) {
+        char shown[256];
+        size_t len = strlen(name);
+        snprintf(shown, sizeof shown, "%s", name);
+        if (len > 6 && ends_with(shown, ".track")) {
+            shown[len - 6] = '\0';
+        }
+        logmsg("GET %s\n", shown);
+    }
+    get_and_download(name, demo_quiet ? 0 : 1);
 }
 
 static int is_list_command(const char *line) {
@@ -1342,6 +1397,9 @@ int main(int argc, char **argv) {
     ensure_dir("cache");
     mutex_init(&refresh_lock);
     mutex_init(&active_lock);
+    mutex_init(&print_lock);
+    mutex_init(&send_delay_lock);
+    demo_quiet = getenv("PEER_DEMO") != NULL;
 
     if (argc > 1) {
         char line[1024] = "";
@@ -1361,7 +1419,9 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    print_banner();
+    if (!demo_quiet) {
+        print_banner();
+    }
     {
         thread_t t;
         if (thread_start(&t, listen_thread, NULL)) {
@@ -1382,7 +1442,9 @@ int main(int argc, char **argv) {
 
     for (;;) {
         char line[1024];
-        logmsg("peer> ");
+        if (!demo_quiet) {
+            logmsg("peer> ");
+        }
         if (!fgets(line, sizeof line, stdin)) {
             break;
         }

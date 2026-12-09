@@ -1,17 +1,19 @@
 #!/bin/bash
-# Starter script for the final demo.
+# Starter script for the final demo. Run this on the peer computer.
+# Start the tracker yourself on the other computer before this script.
 #
-#   t = 0       start the tracker, peer1 (small file) and peer2 (large file).
-#               peer1 and peer2 send createtracker for their file.
-#   t = 30s     start peers 3 to 8. each one does REQ LIST, then GET for both files.
-#   t = 1m30s   start peers 9 to 13 (same as above), then peer1 and peer2 quit.
+#   t = 0       peer1 (small file) and peer2 (large file) send createtracker.
+#   t = 30s     peers 3 to 8 LIST, then GET both files.
+#   t = 1m30s   peers 9 to 13 do the same, then peer1 and peer2 quit.
 #
-# Settings (file names, sizes, timing) are in demo.cfg.
+# Set TRACKER_IP in demo.cfg to the tracker computer's address.
 # Run from the project folder:  ./start_demo.sh
-# Press Ctrl+C at the end to stop everything.
+# Press Ctrl+C at the end to stop the peers.
 
 cd "$(dirname "$0")" || exit 1
 source ./demo.cfg
+
+export PEER_DEMO=1
 
 # when the script ends (or Ctrl+C), stop every program it started
 trap 'trap - INT TERM EXIT; kill 0' INT TERM EXIT
@@ -74,20 +76,23 @@ else
     exit 1
 fi
 
-echo "Building..."
+echo "Building..." >/dev/null
 $MAKE -f makefile > /dev/null || exit 1
 
-# the tracker must not have any tracker files before it starts
-tracker_dir=$(grep -v '^#' sconfig | grep -v '^ *$' | sed -n 2p)
-if [ -n "$tracker_dir" ]; then
-    rm -f "$tracker_dir"/*.track
-fi
+# copy the tracker computer's address into every peer config
+for i in $(seq 1 13); do
+    cfg="peer$i/clientThreadConfig.cfg"
+    awk -v ip="$TRACKER_IP" -v port="$TRACKER_PORT" '
+        /^#/ || /^[[:space:]]*$/ { print; next }
+        { n++; if (n == 1) print port; else if (n == 2) print ip; else print }
+    ' "$cfg" > "$cfg.tmp" && mv "$cfg.tmp" "$cfg"
+done
 
-# start every peer with an empty cache, and peers 3 to 13 with an empty shared folder
+# peers 1 and 2 share only the demo files; peers 3 to 13 start empty
 for i in $(seq 1 13); do
     rm -f "peer$i"/cache/*
     folder=$(shared_folder "$i")
-    if [ "$i" -ge 3 ] && [ -n "$folder" ]; then
+    if [ -n "$folder" ]; then
         rm -f "peer$i/$folder"/*
     fi
 done
@@ -106,25 +111,18 @@ large_size=$(wc -c < "$p2_folder/$LARGE_FILE" | tr -d ' ')
 small_md5=$(get_md5 "$p1_folder/$SMALL_FILE")
 large_md5=$(get_md5 "$p2_folder/$LARGE_FILE")
 
-echo "=== t = 0: starting tracker, peer1 and peer2 ==="
-./tracker 2>&1 | while IFS= read -r line; do echo "Tracker: $line"; done &
-sleep 1
+# peer1 and peer2 quit a few seconds after peers 9 to 13 start
+start_peer 1 "createtracker $SMALL_FILE $small_size $SMALL_DESC $small_md5" "wait $((THIRD_GROUP_TIME + 2))" "quit"
+start_peer 2 "createtracker $LARGE_FILE $large_size $LARGE_DESC $large_md5" "wait $((THIRD_GROUP_TIME + 2))" "quit"
 
-# peer1 and peer2 quit right after peers 9 to 13 start
-start_peer 1 "createtracker $SMALL_FILE $small_size $SMALL_DESC $small_md5" "wait $((THIRD_GROUP_TIME - 1))" "quit"
-start_peer 2 "createtracker $LARGE_FILE $large_size $LARGE_DESC $large_md5" "wait $((THIRD_GROUP_TIME - 1))" "quit"
-
-sleep $((SECOND_GROUP_TIME - 1))
-echo "=== t = ${SECOND_GROUP_TIME}s: starting peers 3 to 8 ==="
+sleep $SECOND_GROUP_TIME
 for i in $(seq 3 8); do
     start_peer "$i" "REQ LIST" "GET $SMALL_FILE.track" "GET $LARGE_FILE.track"
 done
 
 sleep $((THIRD_GROUP_TIME - SECOND_GROUP_TIME))
-echo "=== t = ${THIRD_GROUP_TIME}s: starting peers 9 to 13, stopping peer1 and peer2 ==="
 for i in $(seq 9 13); do
     start_peer "$i" "REQ LIST" "GET $SMALL_FILE.track" "GET $LARGE_FILE.track"
 done
 
-echo "=== Press Ctrl+C to stop everything ==="
 wait
