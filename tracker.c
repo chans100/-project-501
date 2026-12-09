@@ -602,7 +602,11 @@ static void handle_updatetracker_req(socket_t sock, const char *request) {
 
     mutex_unlock(&track_lock);
     if (filesize > 0 && start_byte == 0 && end_byte >= filesize && !already_full) {
-        logmsg("downloaded %s %s %d\n", filename, ip, port);
+        if (port >= 5001 && port <= 5013) {
+            logmsg("Peer%d downloaded %s\n", port - 5000, filename);
+        } else {
+            logmsg("downloaded %s %s %d\n", filename, ip, port);
+        }
     }
     snprintf(reply, sizeof reply, "<updatetracker %s succ>\n", filename);
     send_str(sock, reply);
