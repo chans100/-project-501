@@ -330,45 +330,6 @@ static void refresh_shared_files(void) {
 #endif
 }
 
-/* True if every chunk covering [start, start+size) is marked done in the
- * resume record. Complete seeds have no .rec/.track and may serve anything. */
-static int can_serve_range(const char *name, long start, int size) {
-    char rec_path[512];
-    char track_path[512];
-    FILE *r;
-    long first;
-    long last;
-    long i;
-    long rec_len;
-
-    snprintf(track_path, sizeof track_path, "cache/%s.track", name);
-    snprintf(rec_path, sizeof rec_path, "cache/%s.rec", name);
-    rec_len = file_size_of(rec_path);
-    if (rec_len < 0 && file_size_of(track_path) < 0) {
-        return 1; /* finished seed */
-    }
-    if (rec_len <= 0 || start < 0 || size <= 0) {
-        return 0;
-    }
-    first = start / MAX_CHUNK;
-    last = (start + size - 1) / MAX_CHUNK;
-    if (last >= rec_len) {
-        return 0;
-    }
-    r = fopen(rec_path, "rb");
-    if (!r) {
-        return 0;
-    }
-    for (i = first; i <= last; i++) {
-        if (fseek(r, i, SEEK_SET) != 0 || fgetc(r) != '1') {
-            fclose(r);
-            return 0;
-        }
-    }
-    fclose(r);
-    return 1;
-}
-
 THREAD_FN(serve_peer, arg) {
     socket_t s = (socket_t)(intptr_t)arg;
     char line[1024];
@@ -392,11 +353,6 @@ THREAD_FN(serve_peer, arg) {
         }
         if (size <= 0 || size > MAX_CHUNK) {
             logmsg("Rejected request for %d bytes of %s (max is %d)\n", size, name, MAX_CHUNK);
-            send_all(s, "<GET invalid>\n", 14);
-            continue;
-        }
-        /* Do not serve holes in a file that is still being assembled. */
-        if (!can_serve_range(name, start, size)) {
             send_all(s, "<GET invalid>\n", 14);
             continue;
         }
@@ -785,7 +741,6 @@ static int worker_choose_seed(download_job *job, int worker_id, long off, int wa
         int unreserved = 1;
         int j;
 
-        /* end is exclusive in tracker entries (0:filesize covers the whole file) */
         if (tried[i] || sd->start > off || sd->end < off + want ||
             (sd->port == my_port && strcmp(sd->ip, my_ip) == 0)) {
             continue;
@@ -799,20 +754,13 @@ static int worker_choose_seed(download_job *job, int worker_id, long off, int wa
                 break;
             }
         }
-        /* Prefer full-file seeds, then an already-open peer, then newest timestamp. */
-        {
-            int full = (sd->start == 0 && sd->end >= job->filesize);
-            int best_full = (best >= 0 && job->seeds[best].start == 0 &&
-                             job->seeds[best].end >= job->filesize);
-            if (best < 0 || (full && !best_full) ||
-                (full == best_full && current && !best_current) ||
-                (full == best_full && current == best_current && unreserved && !best_unreserved) ||
-                (full == best_full && current == best_current &&
-                 unreserved == best_unreserved && sd->ts > job->seeds[best].ts)) {
-                best = i;
-                best_current = current;
-                best_unreserved = unreserved;
-            }
+        if (best < 0 || (current && !best_current) ||
+            (current == best_current && unreserved && !best_unreserved) ||
+            (current == best_current && unreserved == best_unreserved &&
+             sd->ts > job->seeds[best].ts)) {
+            best = i;
+            best_current = current;
+            best_unreserved = unreserved;
         }
     }
     if (best >= 0) {
@@ -1156,6 +1104,9 @@ static void download_from_tracker(const char *track_name, char *body, const char
         }
     }
 
+    if (job.done == job.total) {
+        updatetracker_ex(job.filename, 0, (int)job.filesize, 0);
+    }
     fclose(job.out);
     if (job.rec) {
         fclose(job.rec);
@@ -1167,12 +1118,8 @@ static void download_from_tracker(const char *track_name, char *body, const char
         char actual[33];
         long long sz;
         if (md5[0] && (md5_file(job.path, actual, &sz) != 0 || strcmp(actual, md5) != 0)) {
-            /* Bad data — drop it so we do not advertise or serve holes/zeros. */
-            logmsg("File %s finished but the MD5 does not match; discarding\n", filename);
-            remove(job.path);
-            remove(rec_path);
+            logmsg("File %s finished but the MD5 does not match\n", filename);
         } else {
-            updatetracker_ex(job.filename, 0, (int)job.filesize, 0);
             remove(cache_path);
             remove(rec_path);
             if (!demo_quiet) {
