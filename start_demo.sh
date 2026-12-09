@@ -36,6 +36,13 @@ shared_folder() {
 start_peer() {
     n=$1
     shift
+    # only peers we tell to quit should print "terminated" (not the ones stopped by Ctrl+C)
+    stopping=0
+    for cmd in "$@"; do
+        if [ "$cmd" = "quit" ]; then
+            stopping=1
+        fi
+    done
     (
         cd "peer$n" || exit 1
         {
@@ -52,7 +59,9 @@ start_peer() {
                 sleep 100000
             fi
         } | ./peer 2>&1 | while IFS= read -r line; do echo "Peer$n: $line"; done
-        echo "Peer$n terminated"
+        if [ "$stopping" = 1 ]; then
+            echo "Peer$n terminated"
+        fi
     ) &
 }
 
