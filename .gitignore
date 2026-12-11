@@ -1,3 +1,9 @@
 .DS_Store
 *.exe
 torrents/
+tracker
+peer
+peer*/peer
+peer*/cache/
+peer1/shared/small.txt
+peer2/shared/large.bin
